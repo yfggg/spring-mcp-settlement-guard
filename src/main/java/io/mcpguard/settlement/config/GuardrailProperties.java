@@ -16,7 +16,8 @@ public record GuardrailProperties(
             String currency,
             BigDecimal autoApproveSingleLimit,
             BigDecimal rolling24hOrderLimit,
-            int approvalTtlHours
+            int approvalTtlHours,
+            @DefaultValue("true") boolean requireVerifiedOverchargeForAuto
     ) {
     }
 

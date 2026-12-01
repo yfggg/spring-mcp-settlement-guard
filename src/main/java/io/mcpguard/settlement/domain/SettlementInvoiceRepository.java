@@ -12,6 +12,8 @@ public interface SettlementInvoiceRepository extends JpaRepository<SettlementInv
 
     List<SettlementInvoiceItem> findByBatchIdOrderByOrderIdAsc(String batchId);
 
+    List<SettlementInvoiceItem> findByCustomerEmailIgnoreCaseOrderByOrderIdAsc(String customerEmail);
+
     Optional<SettlementInvoiceItem> findByOrderId(String orderId);
 
     /**

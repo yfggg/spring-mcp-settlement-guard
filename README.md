@@ -121,7 +121,8 @@ Run the full verification suite (50+ offline concurrency, fault-injection, and M
 | MCP Tool | Access | Purpose |
 | :--- | :--- | :--- |
 | `reconcile_settlement_batch` | Read-only | Compares invoice expected vs. gateway captured amounts in exact `BigDecimal` (`HALF_UP`), returning per-order variances. |
-| `issue_customer_refund` | Mutating | Validates arguments, claims an idempotency slot, checks order balance and 24h velocity under `SELECT ... FOR UPDATE`, and either settles `<= $50` or holds as `PENDING_APPROVAL`. |
+| `list_customer_refundable_orders` | Read-only | Lists orders belonging to a verified customer email with exact Java-computed remaining overcharge and maximum refundable balance. |
+| `issue_customer_refund` | Mutating | Validates arguments and optional customer ownership, claims an idempotency slot, checks balance, verified overcharge, and 24h velocity under `SELECT ... FOR UPDATE`, and either settles `<= $50` overcharges or holds as `PENDING_APPROVAL`. |
 | `get_approval_status` | Read-only | Returns current approval status and settled `refundTxId` without exposing internal thresholds or reviewer identities. |
 
 | Failure Mode | Server-Side Guardrail |
@@ -130,9 +131,9 @@ Run the full verification suite (50+ offline concurrency, fault-injection, and M
 | **Gateway timeouts mid-payout** | Allowance commits as `EXECUTING` *before* calling the gateway outside any DB transaction. Timeouts freeze as `PAYOUT_UNKNOWN` so a rollback never re-opens a claimed payout. |
 | **Single-actor resolution risk** | `PAYOUT_UNKNOWN` requires two distinct reviewers (`CONFIRM` or `RELEASE`), verified twice against the payment provider's refund lookup and enforced by a unique `transaction_id` constraint. |
 | **Smurfing & over-refunds** | Per-order `SELECT ... FOR UPDATE` lock checks `amount <= captured - refunded - reserved` and sums `EXECUTED`, `EXECUTING`, `PAYOUT_UNKNOWN`, and `PENDING_APPROVAL` across a rolling 24h window (`<= $200`). |
-| **Prompt injection & probing** | Bean Validation rejects malformed inputs before any DB write; paused responses return opaque hold messages without leaking thresholds or remaining allowances. |
+| **Spoken amounts & prompt injection** | Bean Validation rejects malformed inputs before any DB write; spoken/discretionary claims without a verified billing overcharge always pause as `PENDING_APPROVAL` even below `$50`, returning opaque hold messages with zero threshold leak. |
 | **Payload tampering & self-approval** | Paused refunds store a server-keyed `HMAC-SHA256` snapshot; `/approve` accepts no amount body and requires a signed `FINANCE_APPROVER` JWT separate from `X-MCP-API-Key`. |
-| **Mid-flight crashes & schema drift** | `StaleExecutionSweeper` freezes stuck in-flight rows and redelivers unpublished outbox events by `eventId`; Flyway (`V1`–`V5`) owns the schema with Hibernate `ddl-auto: validate`. |
+| **Mid-flight crashes, TTL expiry & schema drift** | `StaleExecutionSweeper` freezes stuck in-flight rows, batch-expires overdue `PENDING_APPROVAL` holds via per-row CAS, and redelivers unpublished outbox events by `eventId`; Flyway (`V1`–`V6`) owns the schema with Hibernate `ddl-auto: validate`. |
 
 ## Where This Fits
 

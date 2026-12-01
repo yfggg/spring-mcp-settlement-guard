@@ -14,7 +14,10 @@ import java.math.BigDecimal;
 @Table(
         name = "settlement_invoice_item",
         uniqueConstraints = @UniqueConstraint(name = "uk_invoice_order_id", columnNames = "order_id"),
-        indexes = @Index(name = "idx_invoice_batch_id", columnList = "batch_id")
+        indexes = {
+                @Index(name = "idx_invoice_batch_id", columnList = "batch_id"),
+                @Index(name = "idx_invoice_customer_email", columnList = "customer_email")
+        }
 )
 public class SettlementInvoiceItem {
 

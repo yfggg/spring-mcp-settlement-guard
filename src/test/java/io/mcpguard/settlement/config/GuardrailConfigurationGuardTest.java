@@ -13,7 +13,7 @@ class GuardrailConfigurationGuardTest {
 
     private static GuardrailProperties props(String agent, String reviewerSecret, String hmac, boolean seed, boolean http) {
         return new GuardrailProperties(
-                new GuardrailProperties.Mandate("USD", new BigDecimal("50.00"), new BigDecimal("200.00"), 24),
+                new GuardrailProperties.Mandate("USD", new BigDecimal("50.00"), new BigDecimal("200.00"), 24, true),
                 new GuardrailProperties.Security(agent, reviewerSecret, "spring-mcp-settlement-guard", hmac),
                 new GuardrailProperties.Recovery(15, 60000, 30),
                 new GuardrailProperties.Demo(seed, http),

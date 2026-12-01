@@ -116,7 +116,7 @@ class StripePaymentGatewayTest {
 
     private StripePaymentGateway newGateway(String key) {
         GuardrailProperties guardrailProps = new GuardrailProperties(
-                new GuardrailProperties.Mandate("USD", new BigDecimal("50.00"), new BigDecimal("200.00"), 24),
+                new GuardrailProperties.Mandate("USD", new BigDecimal("50.00"), new BigDecimal("200.00"), 24, true),
                 new GuardrailProperties.Security(
                         "mcp-demo-agent-key-2026",
                         "mcp-demo-reviewer-jwt-secret-2026-replace-me",

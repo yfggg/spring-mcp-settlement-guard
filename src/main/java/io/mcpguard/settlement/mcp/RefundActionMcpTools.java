@@ -3,6 +3,7 @@ package io.mcpguard.settlement.mcp;
 import io.mcpguard.settlement.guardrail.ApprovalGateService;
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Digits;
+import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
@@ -15,7 +16,7 @@ import org.springframework.validation.annotation.Validated;
 
 /**
  * State-mutating MCP refund tools protected by local hidden mandates, rolling 24h anti-smurfing locks,
- * mandatory idempotency keys, and two-phase human-in-the-loop sign-off.
+ * verified-overcharge checks, idempotency keys, and two-phase human-in-the-loop sign-off.
  *
  * <p>Arguments are validated by Bean Validation before the method body runs, so malformed agent input
  * is rejected before an idempotency slot is claimed or an order row lock is taken.
@@ -32,10 +33,10 @@ public class RefundActionMcpTools {
 
     @Tool(
             name = "issue_customer_refund",
-            description = "Submit a structured customer refund governed by deterministic settlement guardrails and mandatory idempotency protection."
+            description = "Submit a structured customer refund governed by deterministic settlement guardrails. Refunds without a verified billing overcharge on the order are always held in an HMAC-signed snapshot for human sign-off, even below auto-approve limits."
     )
     public ApprovalGateService.RefundDecision issueCustomerRefund(
-            @ToolParam(description = "Target order identifier (letters, digits, '-' or '_'), e.g. ORD-2026-8841")
+            @ToolParam(description = "Target order identifier returned by list_customer_refundable_orders or reconcile_settlement_batch, e.g. ORD-2026-8841")
             @NotBlank
             @Size(max = 64)
             @Pattern(regexp = "^[A-Za-z0-9][A-Za-z0-9_-]*$", message = "must contain only letters, digits, '-' or '_'")
@@ -63,14 +64,22 @@ public class RefundActionMcpTools {
                     required = false)
             @Size(max = 128)
             @Pattern(regexp = "^$|^[A-Za-z0-9._:-]{8,128}$", message = "must contain only letters, digits, '.', '_', ':' or '-'")
-            String idempotencyKey) {
+            String idempotencyKey,
+
+            @ToolParam(
+                    description = "Optional verified customer email for order ownership binding (e.g. billing@northwind.dev). When provided, the refund is rejected if the order belongs to a different customer.",
+                    required = false)
+            @Size(max = 128)
+            @Email
+            String customerEmail) {
 
         return approvalGateService.submitRefund(new ApprovalGateService.RefundCommand(
                 orderId,
                 new BigDecimal(amount),
                 currency,
                 reasonCode,
-                idempotencyKey
+                idempotencyKey,
+                customerEmail
         ));
     }
 

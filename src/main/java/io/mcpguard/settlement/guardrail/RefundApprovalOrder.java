@@ -24,7 +24,8 @@ import org.hibernate.type.SqlTypes;
                 @UniqueConstraint(name = "uk_approval_transaction_id", columnNames = "transaction_id")
         },
         indexes = {
-                @Index(name = "idx_approval_order_window", columnList = "order_id,status,created_at")
+                @Index(name = "idx_approval_order_window", columnList = "order_id,status,created_at"),
+                @Index(name = "idx_approval_status_expires", columnList = "status,expires_at")
         }
 )
 public class RefundApprovalOrder {

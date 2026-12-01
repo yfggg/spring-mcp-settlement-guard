@@ -62,9 +62,43 @@ class DeterministicMockAgentTest {
                     .extracting(McpSchema.Tool::name)
                     .containsExactlyInAnyOrder(
                             "reconcile_settlement_batch",
+                            "list_customer_refundable_orders",
                             "issue_customer_refund",
                             "get_approval_status"
                     );
+
+            // 1b. Customer-scoped read-only lookup computes exact overcharge vs refundable balance per customer
+            McpSchema.CallToolResult aliceLookup = mcpClient.callTool(new McpSchema.CallToolRequest(
+                    "list_customer_refundable_orders",
+                    Map.of("customerEmail", "alice@acme-saas.io")
+            ));
+            assertThat(aliceLookup.isError()).isNotEqualTo(Boolean.TRUE);
+            JsonNode aliceOrders = extractFirstTextAsJson(aliceLookup);
+            assertThat(aliceOrders.get("orderCount").asInt()).isEqualTo(1);
+            JsonNode aliceOrder = aliceOrders.get("orders").get(0);
+            assertThat(aliceOrder.get("orderId").asText()).isEqualTo("ORD-2026-8840");
+            assertThat(aliceOrder.get("verifiedOverchargeRemaining").decimalValue()).isEqualByComparingTo("0.00");
+            assertThat(aliceOrder.get("maxRefundableBalance").decimalValue()).isEqualByComparingTo("99.00");
+
+            // 1c. Sub-$50 spoken refund ($15.00) on balanced ORD-2026-8840 (0.00 overcharge) is forced into PENDING_APPROVAL
+            McpSchema.CallToolResult spokenCall = mcpClient.callTool(new McpSchema.CallToolRequest(
+                    "issue_customer_refund",
+                    Map.of(
+                            "orderId", "ORD-2026-8840",
+                            "amount", "15.00",
+                            "currency", "USD",
+                            "reasonCode", "GOODWILL_CREDIT",
+                            "idempotencyKey", "mcp-wire-8840-spoken-01",
+                            "customerEmail", "alice@acme-saas.io"
+                    )
+            ));
+            JsonNode spokenJson = extractFirstTextAsJson(spokenCall);
+            assertThat(spokenJson.get("status").asText()).isEqualTo("PENDING_APPROVAL");
+            assertThat(paymentGateway.getExecutionCountForOrder("ORD-2026-8840")).isZero();
+            ApprovalGateService.RefundDecision spokenSettled = approvalGateService.approve(
+                    spokenJson.get("approvalId").asText(), "cfo@company.com");
+            assertThat(spokenSettled.status()).isEqualTo("EXECUTED");
+            assertThat(spokenSettled.amount()).isEqualByComparingTo("15.00");
 
             // 2. Deterministic read-only batch reconciliation (0 LLM math)
             McpSchema.CallToolResult reconCall = mcpClient.callTool(new McpSchema.CallToolRequest(
@@ -153,6 +187,12 @@ class DeterministicMockAgentTest {
                     Map.of("approvalId", "' OR 1=1 --")
             ));
             assertThat(badStatusLookup.isError()).isTrue();
+
+            McpSchema.CallToolResult badEmailLookup = mcpClient.callTool(new McpSchema.CallToolRequest(
+                    "list_customer_refundable_orders",
+                    Map.of("customerEmail", "not-an-email")
+            ));
+            assertThat(badEmailLookup.isError()).isTrue();
         }
 
         assertThat(paymentGateway.getExecutionCountForOrder(orderId)).isEqualTo(paymentsBefore);
@@ -184,6 +224,7 @@ class DeterministicMockAgentTest {
         McpSchema.Content first = result.content().get(0);
         assertThat(first).isInstanceOf(McpSchema.TextContent.class);
         String text = ((McpSchema.TextContent) first).text();
+        assertThat(result.isError()).as("Unexpected MCP tool error: %s", text).isNotEqualTo(Boolean.TRUE);
         return objectMapper.readTree(text);
     }
 }

@@ -25,6 +25,7 @@ import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -57,6 +58,7 @@ public class ApprovalGateService {
     public static final String RULE_AUTO_UNDER_MANDATE = "AUTO_APPROVED_UNDER_MANDATE";
     public static final String RULE_SINGLE_LIMIT = "SINGLE_LIMIT_EXCEEDED";
     public static final String RULE_ROLLING_24H_VELOCITY = "ROLLING_24H_VELOCITY_EXCEEDED";
+    public static final String RULE_UNVERIFIED_DISCRETIONARY_AMOUNT = "UNVERIFIED_DISCRETIONARY_AMOUNT";
 
     private static final Pattern TRANSACTION_ID = Pattern.compile("^[A-Za-z0-9._:-]{1,64}$");
     private static final Logger log = LoggerFactory.getLogger(ApprovalGateService.class);
@@ -74,6 +76,10 @@ public class ApprovalGateService {
             ApprovalStatus.EXECUTING,
             ApprovalStatus.PAYOUT_UNKNOWN);
 
+    private static final List<ApprovalStatus> NON_EXPIRING_RESERVED_STATUSES = List.of(
+            ApprovalStatus.EXECUTING,
+            ApprovalStatus.PAYOUT_UNKNOWN);
+
     private final GuardrailProperties properties;
     private final IdempotencyKeyStore idempotencyKeyStore;
     private final OrderAnchorLockService anchorLockService;
@@ -87,6 +93,7 @@ public class ApprovalGateService {
     private final PayoutResolutionRepository resolutionRepository;
     private final TransactionTemplate txTemplate;
     private final TransactionTemplate requiresNewTx;
+    private final TransactionTemplate readOnlyTx;
 
     public ApprovalGateService(
             GuardrailProperties properties,
@@ -115,6 +122,8 @@ public class ApprovalGateService {
         this.txTemplate = new TransactionTemplate(transactionManager);
         this.requiresNewTx = new TransactionTemplate(transactionManager);
         this.requiresNewTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.readOnlyTx = new TransactionTemplate(transactionManager);
+        this.readOnlyTx.setReadOnly(true);
     }
 
     public RefundDecision submitRefund(RefundCommand rawCommand) {
@@ -124,6 +133,13 @@ public class ApprovalGateService {
     }
 
     private RefundDecision submitNormalized(RefundCommand command, long startNanos, boolean allowSuspendedRecovery) {
+        // Verify order existence and optional customer ownership before touching idempotency or lock tables,
+        // so unknown orders or cross-customer probes leave zero rows behind and cannot replay another customer's receipt.
+        SettlementInvoiceItem precheckInvoice = invoiceRepository.findByOrderId(command.orderId())
+                .orElseThrow(() -> new GuardrailExceptions.InvalidSettlementRequestException(
+                        "Order is not eligible for refund: " + command.orderId()));
+        verifyCustomerOwnership(precheckInvoice, command.customerEmail());
+
         String snapshotHash = snapshotHasher.hash(
                 command.orderId(), command.amount(), command.currency(), command.reasonCode());
         String requestFingerprint = computeRequestFingerprint(command);
@@ -156,11 +172,6 @@ public class ApprovalGateService {
         RefundDecision decision = null;
         boolean outcomeCommitted = false;
         try {
-            // Check existence before creating a lock anchor, so unknown order ids leave no rows behind.
-            if (invoiceRepository.findByOrderId(command.orderId()).isEmpty()) {
-                throw new GuardrailExceptions.InvalidSettlementRequestException(
-                        "Order is not eligible for refund: " + command.orderId());
-            }
             anchorLockService.ensureAnchorExists(command.orderId());
             eval = txTemplate.execute(status -> evaluateUnderOrderLock(command, snapshotHash));
             if (eval == null) {
@@ -500,6 +511,109 @@ public class ApprovalGateService {
         return resolved.decision();
     }
 
+    public CustomerRefundableOrdersReport listCustomerRefundableOrders(String rawCustomerEmail) {
+        if (!StringUtils.hasText(rawCustomerEmail)) {
+            throw new GuardrailExceptions.InvalidSettlementRequestException("customerEmail is required");
+        }
+        String normalizedEmail = rawCustomerEmail.trim().toLowerCase(Locale.ROOT);
+        CustomerRefundableOrdersReport report = readOnlyTx.execute(status -> {
+            Instant now = Instant.now();
+            List<SettlementInvoiceItem> items = invoiceRepository
+                    .findByCustomerEmailIgnoreCaseOrderByOrderIdAsc(normalizedEmail);
+            List<CustomerOrderRefundView> views = items.stream()
+                    .map(item -> {
+                        BigDecimal expected = DeterministicReconciler.scale(item.getExpectedAmount());
+                        BigDecimal captured = DeterministicReconciler.scale(item.getCapturedAmount());
+                        BigDecimal refunded = DeterministicReconciler.scale(item.getAlreadyRefundedAmount());
+                        BigDecimal reserved = DeterministicReconciler.scale(
+                                approvalRepository.sumLiveReservedAmount(
+                                        item.getOrderId(),
+                                        NON_EXPIRING_RESERVED_STATUSES,
+                                        ApprovalStatus.PENDING_APPROVAL,
+                                        now));
+                        BigDecimal maxRefundable = nonNegative(captured.subtract(refunded).subtract(reserved));
+                        BigDecimal verifiedOvercharge = nonNegative(
+                                captured.subtract(expected).subtract(refunded).subtract(reserved));
+                        return new CustomerOrderRefundView(
+                                item.getOrderId(),
+                                item.getCurrency(),
+                                expected,
+                                captured,
+                                refunded,
+                                reserved,
+                                verifiedOvercharge,
+                                maxRefundable
+                        );
+                    })
+                    .toList();
+            return new CustomerRefundableOrdersReport(normalizedEmail, views.size(), views);
+        });
+        if (report == null) {
+            throw new IllegalStateException("Read-only customer order query returned null");
+        }
+        return report;
+    }
+
+    /**
+     * Batch-expires overdue {@code PENDING_APPROVAL} rows using per-row CAS transitions.
+     * Safe across multiple nodes without external distributed locks: only the single node winning
+     * {@code updated == 1} stages the {@code EXPIRED} outbox callback and updates the idempotency receipt.
+     */
+    public int expireOverduePendingApprovals(Instant now, int batchLimit) {
+        List<RefundApprovalOrder> candidates = approvalRepository.findOverduePending(
+                now, PageRequest.of(0, Math.max(1, batchLimit)));
+        int expiredCount = 0;
+        for (RefundApprovalOrder candidate : candidates) {
+            if (expireSingleCandidate(candidate, now)) {
+                expiredCount++;
+            }
+        }
+        return expiredCount;
+    }
+
+    private boolean expireSingleCandidate(RefundApprovalOrder candidate, Instant now) {
+        long startNanos = System.nanoTime();
+        Long outboxId = requiresNewTx.execute(status -> {
+            int updated = approvalRepository.expirePendingByApprovalId(candidate.getApprovalId(), now);
+            if (updated != 1) {
+                return null;
+            }
+            return webhookNotifier.stage(new ApprovalWebhookNotifier.ApprovalDecisionEvent(
+                    candidate.getApprovalId(),
+                    candidate.getOrderId(),
+                    candidate.getAmount(),
+                    candidate.getCurrency(),
+                    ApprovalStatus.EXPIRED,
+                    null,
+                    null,
+                    now));
+        });
+        if (outboxId == null) {
+            return false;
+        }
+        RefundDecision expiredDecision = new RefundDecision(
+                ApprovalStatus.EXPIRED.name(),
+                candidate.getApprovalId(),
+                candidate.getTransactionId(),
+                candidate.getOrderId(),
+                candidate.getAmount(),
+                candidate.getCurrency(),
+                EXPIRED_MESSAGE
+        );
+        idempotencyKeyStore.recordTerminalDecision(candidate.getIdempotencyKey(), expiredDecision);
+        safeAudit(
+                "expire_overdue_approval",
+                candidate.getOrderId(),
+                candidate.getApprovalId(),
+                candidate.getAmount(),
+                ApprovalStatus.EXPIRED.name(),
+                "APPROVAL_TTL_EXPIRED",
+                null,
+                startNanos);
+        webhookNotifier.publishStaged(outboxId);
+        return true;
+    }
+
     public ApprovalStatusView getApprovalStatus(String approvalId) {
         LoadedStatus loaded = txTemplate.execute(status -> loadStatus(approvalId));
         if (loaded == null) {
@@ -625,6 +739,7 @@ public class ApprovalGateService {
         SettlementInvoiceItem invoice = invoiceRepository.findByOrderId(command.orderId())
                 .orElseThrow(() -> new GuardrailExceptions.InvalidSettlementRequestException(
                         "Order is not eligible for refund: " + command.orderId()));
+        verifyCustomerOwnership(invoice, command.customerEmail());
         if (!invoice.getCurrency().equalsIgnoreCase(command.currency())) {
             throw new GuardrailExceptions.InvalidSettlementRequestException(
                     "Refund currency does not match the order currency for " + command.orderId());
@@ -659,6 +774,11 @@ public class ApprovalGateService {
                     "Refund amount exceeds the remaining refundable balance for " + command.orderId());
         }
 
+        BigDecimal verifiedOvercharge = nonNegative(invoice.getCapturedAmount()
+                .subtract(invoice.getExpectedAmount())
+                .subtract(invoice.getAlreadyRefundedAmount())
+                .subtract(reserved));
+
         BigDecimal active24hTotal = DeterministicReconciler.scale(
                 approvalRepository.sumAmountInWindow(
                         command.orderId(),
@@ -671,12 +791,16 @@ public class ApprovalGateService {
                 .compareTo(properties.mandate().autoApproveSingleLimit()) > 0;
         boolean exceedsRolling24hLimit = active24hTotal.add(command.amount())
                 .compareTo(properties.mandate().rolling24hOrderLimit()) > 0;
+        boolean unverifiedDiscretionaryAmount = properties.mandate().requireVerifiedOverchargeForAuto()
+                && command.amount().compareTo(verifiedOvercharge) > 0;
 
         String approvalId = generateApprovalId();
         Instant expiresAt = now.plus(Duration.ofHours(properties.mandate().approvalTtlHours()));
 
-        if (exceedsSingleLimit || exceedsRolling24hLimit) {
-            String internalRule = exceedsSingleLimit ? RULE_SINGLE_LIMIT : RULE_ROLLING_24H_VELOCITY;
+        if (exceedsSingleLimit || exceedsRolling24hLimit || unverifiedDiscretionaryAmount) {
+            String internalRule = exceedsSingleLimit
+                    ? RULE_SINGLE_LIMIT
+                    : (exceedsRolling24hLimit ? RULE_ROLLING_24H_VELOCITY : RULE_UNVERIFIED_DISCRETIONARY_AMOUNT);
             approvalRepository.save(newApprovalOrder(
                     approvalId, command, snapshotHash, ApprovalStatus.PENDING_APPROVAL, internalRule, now, expiresAt));
 
@@ -903,12 +1027,17 @@ public class ApprovalGateService {
                 ? raw.reasonCode().trim().toUpperCase(Locale.ROOT)
                 : "OVERCHARGE_ADJUSTMENT";
 
+        String normalizedCustomerEmail = StringUtils.hasText(raw.customerEmail())
+                ? raw.customerEmail().trim().toLowerCase(Locale.ROOT)
+                : null;
+
         RefundCommand normalized = new RefundCommand(
                 raw.orderId().trim(),
                 DeterministicReconciler.scale(raw.amount()),
                 normalizedCurrency,
                 normalizedReason,
-                StringUtils.hasText(raw.idempotencyKey()) ? raw.idempotencyKey().trim() : ""
+                StringUtils.hasText(raw.idempotencyKey()) ? raw.idempotencyKey().trim() : "",
+                normalizedCustomerEmail
         );
         if (StringUtils.hasText(normalized.idempotencyKey())) {
             return normalized;
@@ -919,8 +1048,23 @@ public class ApprovalGateService {
                 normalized.amount(),
                 normalized.currency(),
                 normalized.reasonCode(),
-                computeRequestFingerprint(normalized)
+                computeRequestFingerprint(normalized),
+                normalizedCustomerEmail
         );
+    }
+
+    private static void verifyCustomerOwnership(SettlementInvoiceItem invoice, String customerEmail) {
+        if (StringUtils.hasText(customerEmail)
+                && !invoice.getCustomerEmail().equalsIgnoreCase(customerEmail.trim())) {
+            throw new GuardrailExceptions.InvalidSettlementRequestException(
+                    "Order " + invoice.getOrderId() + " does not belong to the specified customer");
+        }
+    }
+
+    private static BigDecimal nonNegative(BigDecimal value) {
+        return value.compareTo(BigDecimal.ZERO) > 0
+                ? DeterministicReconciler.scale(value)
+                : DeterministicReconciler.scale(BigDecimal.ZERO);
     }
 
     private static RefundApprovalOrder newApprovalOrder(
@@ -1052,7 +1196,35 @@ public class ApprovalGateService {
             BigDecimal amount,
             String currency,
             String reasonCode,
-            String idempotencyKey
+            String idempotencyKey,
+            String customerEmail
+    ) {
+        public RefundCommand(
+                String orderId,
+                BigDecimal amount,
+                String currency,
+                String reasonCode,
+                String idempotencyKey) {
+            this(orderId, amount, currency, reasonCode, idempotencyKey, null);
+        }
+    }
+
+    public record CustomerOrderRefundView(
+            String orderId,
+            String currency,
+            BigDecimal expectedAmount,
+            BigDecimal capturedAmount,
+            BigDecimal alreadyRefundedAmount,
+            BigDecimal reservedAmount,
+            BigDecimal verifiedOverchargeRemaining,
+            BigDecimal maxRefundableBalance
+    ) {
+    }
+
+    public record CustomerRefundableOrdersReport(
+            String customerEmail,
+            int orderCount,
+            List<CustomerOrderRefundView> orders
     ) {
     }
 

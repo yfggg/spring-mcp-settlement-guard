@@ -703,7 +703,7 @@ class GuardrailEdgeCaseIT {
     private void seed(String orderId, String captured) {
         if (invoiceRepository.findByOrderId(orderId).isEmpty()) {
             invoiceRepository.save(new SettlementInvoiceItem("BATCH-EDGE", orderId, "qa@example.com", "USD",
-                    new BigDecimal(captured), new BigDecimal(captured), new BigDecimal("0.00")));
+                    BigDecimal.ZERO, new BigDecimal(captured), new BigDecimal("0.00")));
         }
     }
 

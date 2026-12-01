@@ -647,6 +647,7 @@ class ApprovalLifecycleIT {
 
     @Test
     void inProgressRetryKeepsTheSameKey() throws Exception {
+        seedInvoice("ORD-INPROGRESS-01", "100.00");
         ApprovalGateService.RefundCommand command = refund("ORD-INPROGRESS-01", "15.00", "FEE_DIFF", "idem-inflight-01");
         idempotencyKeyStore.tryClaimOrReplay("idem-inflight-01", ApprovalGateService.computeRequestFingerprint(command));
 
@@ -820,6 +821,111 @@ class ApprovalLifecycleIT {
         assertThat(refundedAmount(releaseOrder)).isEqualByComparingTo("20.00");
     }
 
+    @Test
+    void sweeperExpiresOverduePendingApprovalsAtomicallyAcrossConcurrentRuns() throws Exception {
+        String orderId = "ORD-EXPIRE-SWEEP-01";
+        seedInvoice(orderId, "200.00");
+
+        ApprovalGateService.RefundDecision paused = approvalGateService.submitRefund(
+                refund(orderId, "90.00", "DISPUTE", "idem-sweep-expire-01"));
+        assertThat(paused.status()).isEqualTo(ApprovalStatus.PENDING_APPROVAL.name());
+
+        jdbcTemplate.update(
+                "UPDATE refund_approval_order SET expires_at = CURRENT_TIMESTAMP - INTERVAL '2' HOUR WHERE approval_id = ?",
+                paused.approvalId());
+
+        int nodes = 5;
+        ExecutorService pool = Executors.newFixedThreadPool(nodes);
+        CountDownLatch ready = new CountDownLatch(nodes);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<Integer>> sweepCounts = new ArrayList<>();
+        for (int i = 0; i < nodes; i++) {
+            sweepCounts.add(pool.submit(() -> {
+                ready.countDown();
+                start.await(5, TimeUnit.SECONDS);
+                return staleExecutionSweeper.sweep(Instant.now()).expiredApprovals();
+            }));
+        }
+        ready.await(5, TimeUnit.SECONDS);
+        start.countDown();
+
+        int totalExpiredByThisSweep = 0;
+        for (Future<Integer> f : sweepCounts) {
+            totalExpiredByThisSweep += f.get(10, TimeUnit.SECONDS);
+        }
+        pool.shutdownNow();
+
+        // Strictly one node wins the per-row CAS transition and stages the EXPIRED outbox event
+        assertThat(totalExpiredByThisSweep).isGreaterThanOrEqualTo(1);
+        assertThat(approvalRepository.findByApprovalId(paused.approvalId()).orElseThrow().getStatus())
+                .isEqualTo(ApprovalStatus.EXPIRED);
+        assertThat(webhookNotifier.getPublishedEvents())
+                .filteredOn(e -> paused.approvalId().equals(e.approvalId()) && e.status() == ApprovalStatus.EXPIRED)
+                .hasSize(1);
+
+        // Retrying the original idempotency key immediately sees EXPIRED from the refreshed receipt
+        ApprovalGateService.RefundDecision replayed = approvalGateService.submitRefund(
+                refund(orderId, "90.00", "DISPUTE", "idem-sweep-expire-01"));
+        assertThat(replayed.status()).isEqualTo(ApprovalStatus.EXPIRED.name());
+    }
+
+    @Test
+    void holdsSubLimitDiscretionaryRefundWithoutOverchargeAndEnforcesCustomerOwnership() throws Exception {
+        String orderId = "ORD-SPOKEN-GUARD-01";
+        if (invoiceRepository.findByOrderId(orderId).isEmpty()) {
+            // Expected $100.00 vs captured $110.00 -> only $10.00 is a verified billing overcharge
+            invoiceRepository.save(new SettlementInvoiceItem(
+                    "BATCH-TEST",
+                    orderId,
+                    "buyer@acme.io",
+                    "USD",
+                    new BigDecimal("100.00"),
+                    new BigDecimal("110.00"),
+                    new BigDecimal("0.00")
+            ));
+        }
+
+        // 1. Cross-customer probe is rejected before claiming an idempotency slot or lock anchor
+        assertThatThrownBy(() -> approvalGateService.submitRefund(new ApprovalGateService.RefundCommand(
+                orderId, new BigDecimal("10.00"), "USD", "DUPLICATE_CHARGE", "idem-wrong-owner-01", "intruder@evil.io")))
+                .isInstanceOf(GuardrailExceptions.InvalidSettlementRequestException.class)
+                .hasMessageContaining("does not belong");
+        assertThat(idempotencyRecordRepository.findByIdempotencyKey("idem-wrong-owner-01")).isEmpty();
+
+        // 2. Refund within verified overcharge ($10.00 <= $10.00) and matching customer email auto-executes
+        ApprovalGateService.RefundDecision verifiedAuto = approvalGateService.submitRefund(
+                new ApprovalGateService.RefundCommand(
+                        orderId, new BigDecimal("10.00"), "USD", "SHIPPING_OVERCHARGE", "idem-verified-10", "BUYER@acme.io"));
+        assertThat(verifiedAuto.status()).isEqualTo(ApprovalStatus.EXECUTED.name());
+        assertThat(paymentGateway.getExecutionCountForOrder(orderId)).isEqualTo(1);
+
+        // 3. Another caller cannot replay buyer@acme.io's settled receipt by passing a different customerEmail
+        assertThatThrownBy(() -> approvalGateService.submitRefund(new ApprovalGateService.RefundCommand(
+                orderId, new BigDecimal("10.00"), "USD", "SHIPPING_OVERCHARGE", "idem-verified-10", "intruder@evil.io")))
+                .isInstanceOf(GuardrailExceptions.InvalidSettlementRequestException.class);
+
+        // 4. Spoken/discretionary $25.00 goodwill claim (<= $50 mandate, <= $100 remaining captured,
+        //    but verifiedOverchargeRemaining is now $0.00) MUST pause in an HMAC snapshot for human sign-off
+        ApprovalGateService.RefundDecision spokenHold = approvalGateService.submitRefund(
+                new ApprovalGateService.RefundCommand(
+                        orderId, new BigDecimal("25.00"), "USD", "GOODWILL_CREDIT", "idem-spoken-25", "buyer@acme.io"));
+        assertThat(spokenHold.status()).isEqualTo(ApprovalStatus.PENDING_APPROVAL.name());
+        assertThat(spokenHold.refundTxId()).isNull();
+        assertThat(paymentGateway.getExecutionCountForOrder(orderId)).isEqualTo(1);
+        assertThat(auditLog.findByOrderId(orderId))
+                .extracting(AuditLogRecord::getInternalPolicyRule)
+                .contains(ApprovalGateService.RULE_UNVERIFIED_DISCRETIONARY_AMOUNT);
+
+        // 5. Once approved by finance, payout executes strictly from the Java-persisted snapshot
+        mockMvc.perform(post("/api/approvals/{id}/approve", spokenHold.approvalId())
+                        .header(HttpHeaders.AUTHORIZATION, ReviewerTokens.bearer(REVIEWER_EMAIL)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("EXECUTED"))
+                .andExpect(jsonPath("$.amount").value(25.00));
+        assertThat(paymentGateway.getExecutionCountForOrder(orderId)).isEqualTo(2);
+        assertThat(refundedAmount(orderId)).isEqualByComparingTo("35.00");
+    }
+
     private String approvalIdOf(String orderId) {
         return jdbcTemplate.queryForObject(
                 "SELECT approval_id FROM refund_approval_order WHERE order_id = ? ORDER BY id LIMIT 1",
@@ -847,7 +953,7 @@ class ApprovalLifecycleIT {
                     orderId,
                     "qa@example.com",
                     "USD",
-                    new BigDecimal(capturedAmount),
+                    BigDecimal.ZERO,
                     new BigDecimal(capturedAmount),
                     new BigDecimal("0.00")
             ));

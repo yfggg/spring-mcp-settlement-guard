@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -66,6 +67,39 @@ public interface RefundApprovalOrderRepository extends JpaRepository<RefundAppro
     BigDecimal sumAmountByStatuses(
             @Param("orderId") String orderId,
             @Param("statuses") Collection<ApprovalStatus> statuses);
+
+    /** Read-only reservation sum that ignores pending rows whose TTL has already elapsed. */
+    @Query("""
+            SELECT COALESCE(SUM(r.amount), 0)
+              FROM RefundApprovalOrder r
+             WHERE r.orderId = :orderId
+               AND (r.status IN :nonExpiringStatuses
+                    OR (r.status = :pendingStatus AND r.expiresAt > :now))
+            """)
+    BigDecimal sumLiveReservedAmount(
+            @Param("orderId") String orderId,
+            @Param("nonExpiringStatuses") Collection<ApprovalStatus> nonExpiringStatuses,
+            @Param("pendingStatus") ApprovalStatus pendingStatus,
+            @Param("now") Instant now);
+
+    @Query("""
+            SELECT r FROM RefundApprovalOrder r
+             WHERE r.status = io.mcpguard.settlement.guardrail.ApprovalStatus.PENDING_APPROVAL
+               AND r.expiresAt <= :now
+             ORDER BY r.id ASC
+            """)
+    List<RefundApprovalOrder> findOverduePending(@Param("now") Instant now, Pageable pageable);
+
+    /** Single-row CAS so concurrent sweepers or late reviewers never double-expire or double-notify. */
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("""
+            UPDATE RefundApprovalOrder r
+               SET r.status = io.mcpguard.settlement.guardrail.ApprovalStatus.EXPIRED
+             WHERE r.approvalId = :approvalId
+               AND r.status = io.mcpguard.settlement.guardrail.ApprovalStatus.PENDING_APPROVAL
+               AND r.expiresAt <= :now
+            """)
+    int expirePendingByApprovalId(@Param("approvalId") String approvalId, @Param("now") Instant now);
 
     /** CAS: only one reviewer can move a live pending request into EXECUTING. */
     @Modifying(clearAutomatically = true, flushAutomatically = true)

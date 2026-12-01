@@ -37,6 +37,7 @@ guardrail:
     auto-approve-single-limit: 50.00
     rolling-24h-order-limit: 200.00
     approval-ttl-hours: 24
+    require-verified-overcharge-for-auto: true
   security:
     agent-api-key: ${MCP_AGENT_API_KEY:mcp-demo-agent-key-2026}
     reviewer-jwt-secret: ${MCP_REVIEWER_JWT_SECRET:mcp-demo-reviewer-jwt-secret-2026-replace-me}
